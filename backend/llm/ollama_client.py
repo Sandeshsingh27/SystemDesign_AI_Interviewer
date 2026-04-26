@@ -1,0 +1,107 @@
+import json
+import re
+from typing import List, Dict, Any, Optional, Type, TypeVar
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from backend.config import get_settings
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class OllamaError(RuntimeError):
+    pass
+
+
+class OllamaClient:
+    """Thin async wrapper around Ollama's /api/chat endpoint."""
+
+    def __init__(self, base_url: Optional[str] = None, model: Optional[str] = None):
+        s = get_settings()
+        self.base_url = (base_url or s.OLLAMA_BASE_URL).rstrip("/")
+        self.model = model or s.OLLAMA_MODEL
+        self.timeout = s.OLLAMA_TIMEOUT
+
+    async def chat(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float = 0.4,
+        json_mode: bool = False,
+    ) -> str:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": temperature},
+        }
+        if json_mode:
+            payload["format"] = "json"
+
+        url = f"{self.base_url}/api/chat"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                resp = await client.post(url, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.HTTPError as e:
+            raise OllamaError(f"Ollama request failed: {e}") from e
+
+        msg = data.get("message", {})
+        content = msg.get("content", "")
+        if not content:
+            raise OllamaError(f"Empty response from Ollama: {data}")
+        return content
+
+    async def chat_structured(
+        self,
+        messages: List[Dict[str, str]],
+        schema: Type[T],
+        *,
+        temperature: float = 0.2,
+        max_retries: int = 2,
+    ) -> T:
+        """Get a Pydantic-validated structured object back from the model."""
+        attempts: List[Dict[str, str]] = list(messages)
+        last_err: Optional[str] = None
+
+        for _ in range(max_retries + 1):
+            raw = await self.chat(attempts, temperature=temperature, json_mode=True)
+            parsed = _extract_json(raw)
+            if parsed is not None:
+                try:
+                    return schema.model_validate(parsed)
+                except ValidationError as ve:
+                    last_err = str(ve)
+            else:
+                last_err = "Could not parse JSON from model output."
+
+            attempts = list(messages) + [
+                {
+                    "role": "user",
+                    "content": (
+                        "Your previous response could not be parsed.\n"
+                        f"Error: {last_err}\n"
+                        "Return ONLY a single valid JSON object that conforms exactly "
+                        "to the requested schema. No prose, no markdown."
+                    ),
+                }
+            ]
+
+        raise OllamaError(f"Failed to get valid structured output. Last error: {last_err}")
+
+
+def _extract_json(text: str) -> Optional[dict]:
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if not match:
+        return None
+    try:
+        return json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return None
