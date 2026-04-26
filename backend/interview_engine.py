@@ -1,4 +1,4 @@
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, AsyncIterator
 from pydantic import BaseModel, Field
 
 from backend.llm.ollama_client import OllamaClient
@@ -51,6 +51,24 @@ class InterviewEngine:
         )
         messages.extend(history)
         return (await self.client.chat(messages, temperature=0.5)).strip()
+
+    async def next_turn_stream(
+        self,
+        topic: str,
+        phase: str,
+        design_context: dict,
+        history: List[Dict[str, str]],
+    ) -> AsyncIterator[str]:
+        messages = [{"role": "system", "content": INTERVIEWER_SYSTEM_PROMPT}]
+        messages.append(
+            {
+                "role": "system",
+                "content": build_phase_instruction(topic, phase, design_context),
+            }
+        )
+        messages.extend(history)
+        async for chunk in self.client.chat_stream(messages, temperature=0.5):
+            yield chunk
 
     # ---------------- Phase transition ----------------
     async def update_phase_and_context(

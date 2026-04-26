@@ -1,6 +1,6 @@
 import json
 import re
-from typing import List, Dict, Any, Optional, Type, TypeVar
+from typing import List, Dict, Any, Optional, Type, TypeVar, AsyncIterator
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -53,6 +53,67 @@ class OllamaClient:
         if not content:
             raise OllamaError(f"Empty response from Ollama: {data}")
         return content
+
+    async def chat_stream(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float = 0.4,
+    ) -> AsyncIterator[str]:
+        """Yield content tokens as they are produced by the model."""
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "options": {"temperature": temperature},
+        }
+        url = f"{self.base_url}/api/chat"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with client.stream("POST", url, json=payload) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if "error" in obj:
+                            raise OllamaError(f"Ollama returned error: {obj['error']}")
+                        chunk = (obj.get("message") or {}).get("content", "")
+                        if chunk:
+                            yield chunk
+                        if obj.get("done"):
+                            break
+        except httpx.ReadTimeout as e:
+            raise OllamaError(
+                f"Ollama timed out after {self.timeout}s while streaming "
+                f"(model='{self.model}'). Increase OLLAMA_TIMEOUT in .env or use a smaller model."
+            ) from e
+        except httpx.RemoteProtocolError as e:
+            raise OllamaError(
+                f"Ollama closed the connection mid-stream (model='{self.model}'). "
+                "Likely out of memory/VRAM, the model crashed, or `ollama serve` restarted. "
+                "Check the Ollama terminal logs."
+            ) from e
+        except httpx.ConnectError as e:
+            raise OllamaError(
+                f"Cannot reach Ollama at {self.base_url}. Is `ollama serve` running?"
+            ) from e
+        except httpx.HTTPStatusError as e:
+            body = ""
+            try:
+                body = (await e.response.aread()).decode(errors="ignore")[:500]
+            except Exception:
+                pass
+            raise OllamaError(
+                f"Ollama HTTP {e.response.status_code} (model='{self.model}'): {body or 'no body'}"
+            ) from e
+        except httpx.HTTPError as e:
+            raise OllamaError(
+                f"Ollama stream failed ({type(e).__name__}: {e or 'no detail'})."
+            ) from e
 
     async def chat_structured(
         self,
