@@ -45,8 +45,29 @@ class OllamaClient:
                 resp = await client.post(url, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+        except httpx.ReadTimeout as e:
+            raise OllamaError(
+                f"Ollama timed out after {self.timeout}s (model='{self.model}'). "
+                "The transcript may be too long for this model. "
+                "Increase OLLAMA_TIMEOUT in .env or use a smaller/faster model."
+            ) from e
+        except httpx.ConnectError as e:
+            raise OllamaError(
+                f"Cannot reach Ollama at {self.base_url}. Is `ollama serve` running?"
+            ) from e
+        except httpx.HTTPStatusError as e:
+            body = ""
+            try:
+                body = e.response.text[:500]
+            except Exception:
+                pass
+            raise OllamaError(
+                f"Ollama HTTP {e.response.status_code} (model='{self.model}'): {body or 'no body'}"
+            ) from e
         except httpx.HTTPError as e:
-            raise OllamaError(f"Ollama request failed: {e}") from e
+            raise OllamaError(
+                f"Ollama request failed ({type(e).__name__}: {e or 'no detail'})."
+            ) from e
 
         msg = data.get("message", {})
         content = msg.get("content", "")

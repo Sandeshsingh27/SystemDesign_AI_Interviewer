@@ -112,7 +112,24 @@ class InterviewEngine:
         design_context: dict,
         history: List[Dict[str, str]],
     ) -> EvaluationModel:
-        transcript = _format_transcript(history)
+        from backend.config import get_settings
+
+        s = get_settings()
+
+        # Cap transcript size to keep the prompt small. For very long
+        # interviews, keep the first 2 turns (problem framing) and the
+        # last N turns (deep-dive + decisions) — the bits that matter
+        # most for scoring.
+        MAX_TURNS = 18
+        condensed = history
+        if len(history) > MAX_TURNS:
+            condensed = history[:2] + history[-(MAX_TURNS - 2):]
+        transcript = _format_transcript(condensed)
+        # Hard char cap as a final safety net.
+        MAX_CHARS = 12000
+        if len(transcript) > MAX_CHARS:
+            transcript = transcript[-MAX_CHARS:]
+
         messages = [
             {"role": "system", "content": EVALUATION_PROMPT},
             {
@@ -124,7 +141,26 @@ class InterviewEngine:
                 ),
             },
         ]
-        return await self.client.chat_structured(messages, EvaluationModel, temperature=0.1)
+
+        # Pick evaluator backend.
+        if (s.EVAL_PROVIDER or "ollama").lower() == "github":
+            from backend.llm.github_models_client import GitHubModelsClient
+
+            eval_client = GitHubModelsClient()
+        else:
+            # Use a dedicated (smaller/faster) Ollama model + a longer
+            # timeout if configured. Falls back to the main client otherwise.
+            eval_model = s.OLLAMA_EVAL_MODEL or self.client.model
+            if (
+                eval_model != self.client.model
+                or s.OLLAMA_EVAL_TIMEOUT != s.OLLAMA_TIMEOUT
+            ):
+                eval_client = OllamaClient(model=eval_model)
+                eval_client.timeout = s.OLLAMA_EVAL_TIMEOUT
+            else:
+                eval_client = self.client
+
+        return await eval_client.chat_structured(messages, EvaluationModel, temperature=0.1)
 
 
 def _format_transcript(history: List[Dict[str, str]]) -> str:

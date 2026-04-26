@@ -223,11 +223,19 @@ with st.sidebar:
                 try:
                     r = requests.post(
                         f"{API_URL}/sessions/{st.session_state.session_id}/evaluate",
-                        timeout=300,
+                        timeout=600,
                     )
-                    r.raise_for_status()
-                    st.session_state.evaluation = r.json()["evaluation"]
-                    st.session_state.phase = "done"
+                    if not r.ok:
+                        # Surface the actual backend detail (HTTPException body),
+                        # not just the status line.
+                        try:
+                            detail = r.json().get("detail", r.text)
+                        except Exception:
+                            detail = r.text or f"HTTP {r.status_code}"
+                        st.error(f"Evaluation failed: {detail}")
+                    else:
+                        st.session_state.evaluation = r.json()["evaluation"]
+                        st.session_state.phase = "done"
                 except Exception as e:
                     st.error(f"Evaluation failed: {e}")
 
