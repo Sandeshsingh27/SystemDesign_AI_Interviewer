@@ -5,8 +5,20 @@ from pydantic import BaseModel, Field
 Phase = Literal["intro", "requirements", "high_level", "deep_dive", "evaluation", "done"]
 
 
+class LLMSelection(BaseModel):
+    """Per-request LLM provider override.
+
+    - ``provider``: "ollama" or "github". None = use server default.
+    - ``model``: model id valid for the chosen provider. None = provider default.
+    """
+
+    provider: Optional[Literal["ollama", "github"]] = None
+    model: Optional[str] = None
+
+
 class CreateSessionRequest(BaseModel):
     topic: str = Field(..., examples=["Design a URL Shortener"])
+    llm: Optional[LLMSelection] = None
 
 
 class CreateSessionResponse(BaseModel):
@@ -18,6 +30,11 @@ class CreateSessionResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str
+    llm: Optional[LLMSelection] = None
+
+
+class EvaluateRequest(BaseModel):
+    llm: Optional[LLMSelection] = None
 
 
 class ChatResponse(BaseModel):

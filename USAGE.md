@@ -19,11 +19,11 @@ The AI plays the role of a **Staff Software Engineer interviewer** that:
 
 ## 🚦 Prerequisites (one-time)
 
-You need **3 things running**:
+You need **at least one LLM provider** + the backend + the UI.
 
 | # | Service     | Port  | How to start                                             |
 | - | ----------- | ----- | -------------------------------------------------------- |
-| 1 | **Ollama**  | 11434 | `ollama serve`                                           |
+| 1 | **Ollama**  | 11434 | `ollama serve` *(skip if you only use GitHub Models)*    |
 | 2 | **Backend** | 8000  | `uvicorn backend.main:app --reload --port 8000`          |
 | 3 | **UI**      | 8501  | `streamlit run frontend/app.py`                          |
 
@@ -31,6 +31,8 @@ Open 3 terminals — one for each. The backend and UI terminals must have the ve
 
 > Make sure your `.env` `OLLAMA_MODEL` matches a model from `ollama list`.
 > Recommended for this project: `gpt-oss:20b`, `gemma3:27b`, or `mistral:latest`.
+> If you only want to use GitHub Models, set `GITHUB_TOKEN` in `.env` and pick
+> the GitHub provider from the sidebar — Ollama is then optional.
 
 ---
 
@@ -48,11 +50,24 @@ In the **left sidebar**, type a topic. Examples:
 - `Design Twitter timeline`
 - `Design a distributed cache`
 
-### Step 3 — Start the interview
+### Step 3 — (Optional) Pick your LLM
+The sidebar has two pickers under **🧠 LLM**:
+- **Interview model** — used for every chat turn (streams tokens).
+- **Evaluation model** — used for the final scorecard (returns JSON).
+
+Provider options:
+- **Ollama (local)** — free, private, slower JSON; great for streaming chat.
+- **GitHub Models** — cloud, fast, free with rate limits; great for evaluation.
+
+A common combo: **Ollama for interview** (fast streaming) + **GitHub Models for evaluation** (fast JSON).
+Click **🔄 Refresh model list** if you've just installed a new Ollama model or accepted
+a new GitHub Model in the marketplace.
+
+### Step 4 — Start the interview
 Click **🚀 Start new interview**.
 The interviewer will open with a short problem statement and invite you to begin.
 
-### Step 4 — Chat
+### Step 5 — Chat
 Type in the chat box. Each turn, watch the sidebar:
 
 - **Phase** moves through:
@@ -62,7 +77,12 @@ Type in the chat box. Each turn, watch the sidebar:
 
 The AI will **not** give you the answer. It will keep poking holes — that's the point.
 
-### Step 5 — Finish & evaluate
+**Mid-stream controls** appear above the streaming bubble and on the last user message:
+- **⏹ Stop** — ends the stream now and saves whatever tokens arrived (with a `(stopped by user)` marker).
+- **✏️ Edit** — rewrite your last message; the assistant reply regenerates.
+- **🔁 Retry** — appears after a hard error or a truncated reply; regenerates the last turn.
+
+### Step 6 — Finish & evaluate
 When you've covered the deep-dive, click **📝 Finish & Evaluate** in the sidebar.
 You'll get a scorecard:
 
@@ -77,9 +97,45 @@ You'll get a scorecard:
 | Suggested Level     | string | `Below L4 / L4 / L5 / L6` rough calibration         |
 | Feedback            | text   | 2–4 sentences of actionable critique                |
 
-### Step 6 — Resume later
+### Step 7 — Resume later
 Each session has a **Session ID** in the sidebar.
 Copy it, paste into **Resume session ID**, click **Resume**. Picks up exactly where you left off.
+
+---
+
+## 🔑 Use GitHub Models (cloud LLM)
+
+Faster than local Ollama for evaluation and you can mix-and-match per session.
+
+### 1. Generate a token
+Go to <https://github.com/settings/personal-access-tokens/new> and create a
+**fine-grained PAT** with **Account permissions → Models → Read-only**.
+(Or a classic PAT at <https://github.com/settings/tokens/new> with `read:user`.)
+
+### 2. Accept the model's terms
+Open the model's playground (e.g. <https://github.com/marketplace/models/azure-openai/gpt-4o-mini/playground>)
+and send a test message. This unlocks the model for your token.
+
+### 3. Configure `.env`
+```dotenv
+GITHUB_TOKEN=github_pat_xxxxxxxxxxxxxxxxxxxxxx
+GITHUB_MODELS_MODEL=openai/gpt-4o-mini
+# Optional defaults (only used when no llm is picked from the UI):
+EVAL_PROVIDER=github
+```
+Restart uvicorn (`--reload` does not re-read `.env`), refresh the UI, and the
+GitHub provider will appear in the sidebar with the model catalog your token can use.
+
+### Behind a corporate proxy / antivirus
+If the request fails with `CERTIFICATE_VERIFY_FAILED`, your network is doing
+TLS interception. Two options:
+```dotenv
+# Proper fix: point at the corp root cert
+GITHUB_CA_BUNDLE=C:\path\to\corp-root-ca.pem
+
+# Local-dev escape hatch (insecure, do NOT ship)
+GITHUB_SSL_VERIFY=false
+```
 
 ---
 
@@ -105,9 +161,24 @@ If you skip a phase, the interviewer will pull you back. Don't try to jump strai
 
 Interactive docs: <http://localhost:8000/docs>
 
+> Every endpoint that hits an LLM also accepts an optional `llm` field:
+> `{"llm": {"provider": "github", "model": "openai/gpt-4o-mini"}}`.
+> Omit it to use the server defaults from `.env`.
+
+### List available providers & models
+```powershell
+Invoke-RestMethod http://localhost:8000/providers
+```
+
 ### Start a session
 ```powershell
 $body = '{"topic":"Design a URL Shortener"}'
+Invoke-RestMethod -Uri http://localhost:8000/sessions -Method POST -ContentType "application/json" -Body $body
+```
+
+#### …with a specific provider/model
+```powershell
+$body = '{"topic":"Design a URL Shortener","llm":{"provider":"github","model":"openai/gpt-4o-mini"}}'
 Invoke-RestMethod -Uri http://localhost:8000/sessions -Method POST -ContentType "application/json" -Body $body
 ```
 
@@ -118,9 +189,10 @@ $body = '{"message":"Assume 500M URLs/year and 10K RPS reads, 100 RPS writes."}'
 Invoke-RestMethod -Uri "http://localhost:8000/sessions/$id/chat" -Method POST -ContentType "application/json" -Body $body
 ```
 
-### Get evaluation
+### Get evaluation (with a fast cloud model)
 ```powershell
-Invoke-RestMethod -Uri "http://localhost:8000/sessions/$id/evaluate" -Method POST
+$body = '{"llm":{"provider":"github","model":"openai/gpt-4o-mini"}}'
+Invoke-RestMethod -Uri "http://localhost:8000/sessions/$id/evaluate" -Method POST -ContentType "application/json" -Body $body
 ```
 
 ### List all past sessions
@@ -137,16 +209,31 @@ Invoke-RestMethod -Uri "http://localhost:8000/sessions/$id"
 
 ## ⚙️ Configuration (`.env`)
 
+### Core
 | Variable           | Purpose                                            | Example                                                                       |
 | ------------------ | -------------------------------------------------- | ----------------------------------------------------------------------------- |
 | `OLLAMA_BASE_URL`  | Where Ollama is running                            | `http://localhost:11434`                                                      |
-| `OLLAMA_MODEL`     | Which local model to use                           | `gpt-oss:20b`                                                                 |
+| `OLLAMA_MODEL`     | Default local model for the interview              | `llama3.1:8b`                                                                 |
 | `OLLAMA_TIMEOUT`   | Seconds to wait for a model reply                  | `120`                                                                         |
-| `DATABASE_URL`     | SQLite (default) or Postgres                       | `sqlite:///./sdinterviewer.db` or `postgresql+psycopg2://user:pw@host:5432/db` |
+| `OLLAMA_EVAL_MODEL`| Override model for evaluation only (Ollama)        | `mistral:latest` *(blank = reuse `OLLAMA_MODEL`)*                             |
+| `OLLAMA_EVAL_TIMEOUT`| Longer ceiling for evaluation                    | `600`                                                                         |
+| `DATABASE_URL`     | SQLite (default) or Postgres                       | `sqlite:///./sdinterviewer.db` or `postgresql+psycopg2://user:pw@host:5432/db`|
 | `API_HOST`         | Backend bind host                                  | `0.0.0.0`                                                                     |
 | `API_PORT`         | Backend port                                       | `8000`                                                                        |
 
+### GitHub Models (optional)
+| Variable                | Purpose                                                              | Example                              |
+| ----------------------- | -------------------------------------------------------------------- | ------------------------------------ |
+| `EVAL_PROVIDER`         | Default eval provider when UI doesn't pick one                       | `ollama` or `github`                 |
+| `GITHUB_TOKEN`          | PAT with **Models: Read** permission                                 | `github_pat_xxx`                     |
+| `GITHUB_MODELS_BASE_URL`| API base                                                             | `https://models.github.ai/inference` |
+| `GITHUB_MODELS_MODEL`   | Default GitHub model                                                 | `openai/gpt-4o-mini`                 |
+| `GITHUB_MODELS_TIMEOUT` | Request timeout (s)                                                  | `120`                                |
+| `GITHUB_CA_BUNDLE`      | Custom CA file (corp proxy)                                          | `C:\certs\corp-root.pem`            |
+| `GITHUB_SSL_VERIFY`     | `false` to disable TLS verify (insecure, local dev only)             | `true`                               |
+
 > ⚠️ After editing `.env`, **restart uvicorn**. `--reload` only watches Python files.
+> Settings are also cached in-process, so a restart is required for any env change.
 
 ---
 
@@ -278,9 +365,14 @@ Restart uvicorn — empty tables are recreated automatically.
 | First reply is very slow (30s+)                        | Ollama loading model into RAM/VRAM               | Wait — subsequent turns are fast                                     |
 | Streamlit shows `streamlit: command not found`         | venv not activated                               | Activate venv, then `pip install -r requirements.txt`                |
 | Phase never advances past `requirements`               | You haven't actually clarified scale + functions | Give concrete numbers and a list of must-have features               |
-| Evaluation returns weak / generic feedback             | Model too small for nuanced scoring              | Switch `OLLAMA_MODEL` to `gpt-oss:20b` or `gemma3:27b`               |
+| Evaluation returns weak / generic feedback             | Model too small for nuanced scoring              | Switch eval model to `gpt-oss:20b`, `gemma3:27b`, or GitHub Models   |
 | `psycopg2` build error during `pip install`            | No prebuilt wheel for your Python version        | Already pinned to `2.9.10`; ensure that version is installed         |
 | Can't connect from a remote machine                    | UI hardcoded to `localhost`                      | Set `$env:API_URL="http://<host>:8000"` before launching Streamlit   |
+| `Ollama timed out after 120s` on **Finish & Evaluate** | Long transcript + slow model                     | Raise `OLLAMA_EVAL_TIMEOUT`, or pick a GitHub model in the UI        |
+| `CERTIFICATE_VERIFY_FAILED` on GitHub Models           | Corporate TLS interception                       | Set `GITHUB_CA_BUNDLE` to corp root cert, or `GITHUB_SSL_VERIFY=false` (dev) |
+| `403 No access to model` on GitHub Models              | Haven't accepted the model's terms               | Open the model's playground on the marketplace and send one message  |
+| `401 Unauthorized` on GitHub Models                    | PAT missing **Models: Read**                     | Regenerate token with the right permission                           |
+| Sidebar model dropdown is empty                        | Provider unavailable (no token / Ollama down)    | Fix the provider, click **🔄 Refresh model list**                     |
 
 ---
 
@@ -289,13 +381,17 @@ Restart uvicorn — empty tables are recreated automatically.
 ```powershell
 # 1. Backend healthy?
 Invoke-RestMethod http://localhost:8000/health
-# Expect: { status = "ok"; model = "gpt-oss:20b" }
+# Expect: { status = "ok"; model = "<your default OLLAMA_MODEL>" }
 
-# 2. Ollama healthy?
+# 2. Providers + model lists?
+Invoke-RestMethod http://localhost:8000/providers
+# Expect: ollama (with your local models) and github (available=true if token set)
+
+# 3. Ollama healthy?
 Invoke-RestMethod http://localhost:11434/api/tags
 # Expect: list of models
 
-# 3. UI healthy?
+# 4. UI healthy?
 # Open http://localhost:8501 in browser
 ```
 

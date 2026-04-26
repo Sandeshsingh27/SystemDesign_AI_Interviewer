@@ -14,12 +14,15 @@ from backend.schemas import (
     CreateSessionResponse,
     ChatRequest,
     ChatResponse,
+    EvaluateRequest,
+    LLMSelection,
     SessionOut,
     MessageOut,
     EvaluationResponse,
 )
 from backend.interview_engine import InterviewEngine
 from backend.llm.ollama_client import OllamaError
+from backend.llm import factory as llm_factory
 
 settings = get_settings()
 app = FastAPI(title="AI System Design Interviewer", version="0.1.0")
@@ -35,6 +38,13 @@ app.add_middleware(
 engine = InterviewEngine()
 
 
+def _client_from(llm: LLMSelection | None):
+    """Build an LLM client from a request-level selection. None -> server default."""
+    if llm is None:
+        return None
+    return llm_factory.make_client(provider=llm.provider, model=llm.model)
+
+
 async def _interview_event_gen(
     *,
     session_id: str,
@@ -42,6 +52,7 @@ async def _interview_event_gen(
     phase: str,
     design_context: dict,
     history: List[Dict[str, str]],
+    llm: LLMSelection | None = None,
 ):
     """Shared SSE event generator for chat / retry / edit_last endpoints.
 
@@ -57,9 +68,12 @@ async def _interview_event_gen(
     full_reply_parts: List[str] = []
     truncated = False
     truncate_reason: str | None = None
+    client = _client_from(llm)
 
     try:
-        async for chunk in engine.next_turn_stream(topic, phase, design_context, history):
+        async for chunk in engine.next_turn_stream(
+            topic, phase, design_context, history, client=client
+        ):
             full_reply_parts.append(chunk)
             yield f"data: {_json.dumps({'type': 'token', 'content': chunk})}\n\n"
     except OllamaError as e:
@@ -98,7 +112,7 @@ async def _interview_event_gen(
         new_history = [{"role": m.role, "content": m.content} for m in s2.messages]
         try:
             new_phase, new_ctx = await engine.update_phase_and_context(
-                s2.topic, s2.phase, s2.design_context or {}, new_history
+                s2.topic, s2.phase, s2.design_context or {}, new_history, client=client
             )
             s2.phase = new_phase
             s2.design_context = new_ctx
@@ -135,13 +149,19 @@ def health() -> dict:
     return {"status": "ok", "model": settings.OLLAMA_MODEL}
 
 
+@app.get("/providers")
+def list_providers() -> dict:
+    """Return available LLM providers + their models for the frontend selector."""
+    return llm_factory.discover()
+
+
 @app.post("/sessions", response_model=CreateSessionResponse)
 async def create_session(
     payload: CreateSessionRequest, db: DBSession = Depends(get_db)
 ) -> CreateSessionResponse:
     session_id = uuid.uuid4().hex[:16]
     try:
-        opening = await engine.opening(payload.topic)
+        opening = await engine.opening(payload.topic, client=_client_from(payload.llm))
     except OllamaError as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -189,9 +209,12 @@ async def chat(
     db.refresh(s)
 
     history: List[Dict[str, str]] = [{"role": m.role, "content": m.content} for m in s.messages]
+    client = _client_from(payload.llm)
 
     try:
-        reply = await engine.next_turn(s.topic, s.phase, s.design_context or {}, history)
+        reply = await engine.next_turn(
+            s.topic, s.phase, s.design_context or {}, history, client=client
+        )
     except OllamaError as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -203,7 +226,7 @@ async def chat(
     new_history = [{"role": m.role, "content": m.content} for m in s.messages]
     try:
         new_phase, new_ctx = await engine.update_phase_and_context(
-            s.topic, s.phase, s.design_context or {}, new_history
+            s.topic, s.phase, s.design_context or {}, new_history, client=client
         )
         s.phase = new_phase
         s.design_context = new_ctx
@@ -246,6 +269,7 @@ async def chat_stream(
     topic = s.topic
     phase = s.phase
     design_context = s.design_context or {}
+    selection = payload.llm
 
     async def event_gen():
         async for ev in _interview_event_gen(
@@ -254,6 +278,7 @@ async def chat_stream(
             phase=phase,
             design_context=design_context,
             history=history,
+            llm=selection,
         ):
             yield ev
 
@@ -265,7 +290,11 @@ async def chat_stream(
 
 
 @app.post("/sessions/{session_id}/retry/stream")
-async def retry_stream(session_id: str, db: DBSession = Depends(get_db)):
+async def retry_stream(
+    session_id: str,
+    payload: EvaluateRequest | None = None,
+    db: DBSession = Depends(get_db),
+):
     """Re-generate the assistant reply for the LAST user message (no new user msg added).
 
     Useful when the previous stream failed mid-way. If a partial assistant reply
@@ -295,6 +324,7 @@ async def retry_stream(session_id: str, db: DBSession = Depends(get_db)):
     topic = s.topic
     phase = s.phase
     design_context = s.design_context or {}
+    selection = payload.llm if payload else None
 
     async def event_gen():
         async for ev in _interview_event_gen(
@@ -303,6 +333,7 @@ async def retry_stream(session_id: str, db: DBSession = Depends(get_db)):
             phase=phase,
             design_context=design_context,
             history=history,
+            llm=selection,
         ):
             yield ev
 
@@ -358,6 +389,7 @@ async def edit_last_stream(
     topic = s.topic
     phase = s.phase
     design_context = s.design_context or {}
+    selection = payload.llm
 
     async def event_gen():
         async for ev in _interview_event_gen(
@@ -366,6 +398,7 @@ async def edit_last_stream(
             phase=phase,
             design_context=design_context,
             history=history,
+            llm=selection,
         ):
             yield ev
 
@@ -400,7 +433,7 @@ async def save_partial(
     history = [{"role": m.role, "content": m.content} for m in s.messages]
     try:
         new_phase, new_ctx = await engine.update_phase_and_context(
-            s.topic, s.phase, s.design_context or {}, history
+            s.topic, s.phase, s.design_context or {}, history, client=_client_from(payload.llm)
         )
         s.phase = new_phase
         s.design_context = new_ctx
@@ -413,14 +446,21 @@ async def save_partial(
 
 
 @app.post("/sessions/{session_id}/evaluate", response_model=EvaluationResponse)
-async def evaluate(session_id: str, db: DBSession = Depends(get_db)) -> EvaluationResponse:
+async def evaluate(
+    session_id: str,
+    payload: EvaluateRequest | None = None,
+    db: DBSession = Depends(get_db),
+) -> EvaluationResponse:
     s = db.get(SessionModel, session_id)
     if not s:
         raise HTTPException(status_code=404, detail="Session not found")
 
     history = [{"role": m.role, "content": m.content} for m in s.messages]
+    selection = payload.llm if payload else None
     try:
-        evaluation = await engine.evaluate(s.topic, s.design_context or {}, history)
+        evaluation = await engine.evaluate(
+            s.topic, s.design_context or {}, history, client=_client_from(selection)
+        )
     except OllamaError as e:
         raise HTTPException(status_code=502, detail=str(e))
 

@@ -1,4 +1,4 @@
-"""Minimal OpenAI-compatible client for GitHub Models.
+"""OpenAI-compatible client for GitHub Models.
 
 GitHub Models exposes an OpenAI-style /chat/completions endpoint at
 https://models.github.ai/inference, authenticated with a GitHub PAT
@@ -6,16 +6,13 @@ https://models.github.ai/inference, authenticated with a GitHub PAT
 
 Docs: https://docs.github.com/en/github-models
 Marketplace: https://github.com/marketplace/models
-
-We only implement what the evaluator needs: a JSON-mode `chat_structured`
-call. No streaming, no tools.
 """
 from __future__ import annotations
 
 import json
 import re
 import ssl
-from typing import List, Dict, Any, Optional, Type, TypeVar
+from typing import List, Dict, Any, Optional, Type, TypeVar, AsyncIterator
 
 import certifi
 import httpx
@@ -28,7 +25,11 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class GitHubModelsClient:
-    """OpenAI-compatible client targeting GitHub Models."""
+    """OpenAI-compatible client targeting GitHub Models.
+
+    Implements the same async interface as ``OllamaClient``:
+    ``chat``, ``chat_stream``, ``chat_structured``.
+    """
 
     def __init__(
         self,
@@ -48,67 +49,110 @@ class GitHubModelsClient:
                 "'models: read' permission and set GITHUB_TOKEN in .env."
             )
 
-    async def _chat_json(
-        self,
-        messages: List[Dict[str, str]],
-        *,
-        temperature: float = 0.2,
-    ) -> str:
-        payload: Dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": temperature,
-            "response_format": {"type": "json_object"},
-        }
-        url = f"{self.base_url}/chat/completions"
-        headers = {
+    # ---------- internals ----------
+    def _verify(self):
+        s = get_settings()
+        if not s.GITHUB_SSL_VERIFY:
+            return False
+        ca_path = s.GITHUB_CA_BUNDLE or certifi.where()
+        return ssl.create_default_context(cafile=ca_path)
+
+    def _headers(self) -> Dict[str, str]:
+        return {
             "Authorization": f"Bearer {self.token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        # TLS configuration. On Windows, Python's default SSL context often
-        # can't find the system trust store, so we point it at certifi's
-        # bundled CA list. Allow override via GITHUB_CA_BUNDLE (corporate
-        # root CA) or full disable via GITHUB_SSL_VERIFY=false.
-        s = get_settings()
-        if not s.GITHUB_SSL_VERIFY:
-            verify: Any = False
-        else:
-            ca_path = s.GITHUB_CA_BUNDLE or certifi.where()
-            verify = ssl.create_default_context(cafile=ca_path)
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout, verify=verify) as client:
-                resp = await client.post(url, json=payload, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-        except httpx.ReadTimeout as e:
-            raise OllamaError(
+
+    def _wrap_http_error(self, e: Exception) -> OllamaError:
+        if isinstance(e, httpx.ReadTimeout):
+            return OllamaError(
                 f"GitHub Models timed out after {self.timeout}s "
                 f"(model='{self.model}')."
-            ) from e
-        except httpx.ConnectError as e:
-            raise OllamaError(
-                f"Cannot reach GitHub Models at {self.base_url}: {e}"
-            ) from e
-        except httpx.HTTPStatusError as e:
+            )
+        if isinstance(e, httpx.ConnectError):
+            return OllamaError(f"Cannot reach GitHub Models at {self.base_url}: {e}")
+        if isinstance(e, httpx.HTTPStatusError):
             body = ""
             try:
                 body = e.response.text[:500]
             except Exception:
                 pass
-            raise OllamaError(
+            return OllamaError(
                 f"GitHub Models HTTP {e.response.status_code} "
                 f"(model='{self.model}'): {body or 'no body'}"
-            ) from e
+            )
+        return OllamaError(f"GitHub Models request failed ({type(e).__name__}: {e}).")
+
+    # ---------- public API (matches OllamaClient) ----------
+    async def chat(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float = 0.4,
+        json_mode: bool = False,
+    ) -> str:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        url = f"{self.base_url}/chat/completions"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, verify=self._verify()) as client:
+                resp = await client.post(url, json=payload, headers=self._headers())
+                resp.raise_for_status()
+                data = resp.json()
         except httpx.HTTPError as e:
-            raise OllamaError(
-                f"GitHub Models request failed ({type(e).__name__}: {e})."
-            ) from e
+            raise self._wrap_http_error(e) from e
 
         try:
-            return data["choices"][0]["message"]["content"] or ""
+            content = data["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError) as e:
             raise OllamaError(f"Unexpected GitHub Models response: {data}") from e
+        if not content:
+            raise OllamaError(f"Empty response from GitHub Models: {data}")
+        return content
+
+    async def chat_stream(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        temperature: float = 0.4,
+    ) -> AsyncIterator[str]:
+        """Stream tokens from GitHub Models using OpenAI-style SSE."""
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        url = f"{self.base_url}/chat/completions"
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, verify=self._verify()) as client:
+                async with client.stream("POST", url, json=payload, headers=self._headers()) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        try:
+                            delta = obj["choices"][0].get("delta") or {}
+                        except (KeyError, IndexError, TypeError):
+                            continue
+                        chunk = delta.get("content") or ""
+                        if chunk:
+                            yield chunk
+        except httpx.HTTPError as e:
+            raise self._wrap_http_error(e) from e
 
     async def chat_structured(
         self,
@@ -122,7 +166,7 @@ class GitHubModelsClient:
         last_err: Optional[str] = None
 
         for _ in range(max_retries + 1):
-            raw = await self._chat_json(attempts, temperature=temperature)
+            raw = await self.chat(attempts, temperature=temperature, json_mode=True)
             parsed = _extract_json(raw)
             if parsed is not None:
                 try:

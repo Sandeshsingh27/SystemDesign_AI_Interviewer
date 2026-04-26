@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     EVAL_PROVIDER: str = "ollama"
     # Required if EVAL_PROVIDER=github. Use a fine-grained PAT with
     # "models: read" permission, or a classic PAT for github.com.
+    # NEVER hardcode here - set via .env (which is gitignored).
     GITHUB_TOKEN: str = ""
     GITHUB_MODELS_BASE_URL: str = "https://models.github.ai/inference"
     GITHUB_MODELS_MODEL: str = "openai/gpt-4o-mini"

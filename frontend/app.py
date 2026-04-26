@@ -32,6 +32,31 @@ if "streaming" not in st.session_state:
     st.session_state.streaming = False
 if "live_buffer" not in st.session_state:
     st.session_state.live_buffer = ""
+# LLM selection (interview + evaluation can be different).
+if "llm_interview" not in st.session_state:
+    st.session_state.llm_interview = {"provider": None, "model": None}
+if "llm_eval" not in st.session_state:
+    st.session_state.llm_eval = {"provider": None, "model": None}
+if "providers_info" not in st.session_state:
+    st.session_state.providers_info = None
+
+
+@st.cache_data(ttl=60)
+def _fetch_providers() -> dict:
+    try:
+        r = requests.get(f"{API_URL}/providers", timeout=15)
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        return {"providers": [], "defaults": {}}
+
+
+def _llm_payload(which: str) -> dict | None:
+    """Return {'provider':..., 'model':...} or None if user kept defaults."""
+    sel = st.session_state.get(f"llm_{which}", {}) or {}
+    if not sel.get("provider") and not sel.get("model"):
+        return None
+    return {k: v for k, v in sel.items() if v}
 
 
 # ---------- Recover from a Stop click ----------
@@ -44,9 +69,14 @@ if st.session_state.streaming and st.session_state.session_id:
     st.session_state.live_buffer = ""
     if partial.strip():
         try:
+            _body = {"message": partial}
+            _sel = st.session_state.get("llm_interview") or {}
+            _sel = {k: v for k, v in _sel.items() if v}
+            if _sel:
+                _body["llm"] = _sel
             requests.post(
                 f"{API_URL}/sessions/{st.session_state.session_id}/save_partial",
-                json={"message": partial},
+                json=_body,
                 timeout=60,
             )
             st.toast("⏹️ Stopped. Partial reply kept.", icon="⏹️")
@@ -172,12 +202,91 @@ def _refresh_from_server() -> None:
 
 # ---------- Sidebar ----------
 with st.sidebar:
+    # ----- LLM picker -----
+    st.header("🧠 LLM")
+    info = _fetch_providers()
+    providers = info.get("providers", [])
+    defaults = info.get("defaults", {})
+
+    if not providers:
+        st.warning("Backend unreachable. Start uvicorn and refresh.")
+    else:
+        # Build label maps: "Ollama (local) — unavailable" if missing
+        prov_labels = []
+        prov_ids = []
+        prov_by_id = {}
+        for p in providers:
+            label = p["label"] + ("" if p["available"] else " — unavailable")
+            prov_labels.append(label)
+            prov_ids.append(p["name"])
+            prov_by_id[p["name"]] = p
+
+        def _picker(which: str, header: str, default_key: str):
+            st.markdown(f"**{header}**")
+            d = defaults.get(default_key, {})
+            current = st.session_state[f"llm_{which}"]
+            cur_prov = current.get("provider") or d.get("provider") or prov_ids[0]
+            try:
+                idx = prov_ids.index(cur_prov)
+            except ValueError:
+                idx = 0
+            chosen_prov = st.selectbox(
+                "Provider",
+                options=prov_ids,
+                index=idx,
+                format_func=lambda pid: prov_by_id[pid]["label"]
+                + ("" if prov_by_id[pid]["available"] else " — unavailable"),
+                key=f"prov_{which}",
+                label_visibility="collapsed",
+            )
+            p_info = prov_by_id[chosen_prov]
+            models = p_info.get("models") or []
+            default_model = d.get("model") or p_info.get("default_model") or ""
+            if models:
+                cur_model = current.get("model") or default_model
+                try:
+                    midx = models.index(cur_model)
+                except ValueError:
+                    midx = 0
+                chosen_model = st.selectbox(
+                    "Model",
+                    options=models,
+                    index=midx,
+                    key=f"model_{which}",
+                    label_visibility="collapsed",
+                )
+            else:
+                chosen_model = st.text_input(
+                    "Model",
+                    value=current.get("model") or default_model,
+                    key=f"model_{which}",
+                    label_visibility="collapsed",
+                    placeholder="model id",
+                )
+            st.session_state[f"llm_{which}"] = {
+                "provider": chosen_prov,
+                "model": chosen_model or None,
+            }
+            if not p_info["available"]:
+                st.caption("⚠️ Provider not configured (missing token / not running).")
+
+        _picker("interview", "Interview model", "interview")
+        _picker("eval", "Evaluation model", "evaluation")
+        if st.button("🔄 Refresh model list", use_container_width=True):
+            _fetch_providers.clear()
+            st.rerun()
+
+    st.divider()
     st.header("Interview Setup")
     topic = st.text_input("Topic", value="Design a URL Shortener")
 
     if st.button("🚀 Start new interview", use_container_width=True):
         try:
-            r = requests.post(f"{API_URL}/sessions", json={"topic": topic}, timeout=180)
+            body = {"topic": topic}
+            sel = _llm_payload("interview")
+            if sel:
+                body["llm"] = sel
+            r = requests.post(f"{API_URL}/sessions", json=body, timeout=180)
             r.raise_for_status()
             data = r.json()
             st.session_state.session_id = data["session_id"]
@@ -221,8 +330,13 @@ with st.sidebar:
         else:
             with st.spinner("Evaluating transcript..."):
                 try:
+                    body = {}
+                    sel = _llm_payload("eval")
+                    if sel:
+                        body["llm"] = sel
                     r = requests.post(
                         f"{API_URL}/sessions/{st.session_state.session_id}/evaluate",
+                        json=body,
                         timeout=600,
                     )
                     if not r.ok:
@@ -292,9 +406,13 @@ if st.session_state.session_id and st.session_state.phase != "done":
             st.session_state.editing = False
             edited_text = new_text.strip()
             with st.chat_message("assistant"):
+                _payload = {"message": edited_text}
+                _sel = _llm_payload("interview")
+                if _sel:
+                    _payload["llm"] = _sel
                 buf, phase, ctx, err, trunc = _stream_assistant(
                     f"{API_URL}/sessions/{st.session_state.session_id}/edit_last/stream",
-                    payload={"message": edited_text},
+                    payload=_payload,
                 )
             if err:
                 st.session_state.last_error = err
@@ -310,9 +428,10 @@ if st.session_state.session_id and st.session_state.phase != "done":
         c1, c2, _ = st.columns([1, 1, 8])
         if c1.button("🔁", key="retry_btn", help="Retry the last turn"):
             with st.chat_message("assistant"):
+                _sel = _llm_payload("interview")
                 buf, phase, ctx, err, trunc = _stream_assistant(
                     f"{API_URL}/sessions/{st.session_state.session_id}/retry/stream",
-                    payload=None,
+                    payload=({"llm": _sel} if _sel else None),
                 )
             if err:
                 st.session_state.last_error = err
@@ -332,9 +451,10 @@ if st.session_state.session_id and st.session_state.phase != "done":
         if c1.button("🔁", key="retry_trunc_btn", help="Regenerate the last reply"):
             st.session_state.last_truncated = False
             with st.chat_message("assistant"):
+                _sel = _llm_payload("interview")
                 buf, phase, ctx, err, trunc = _stream_assistant(
                     f"{API_URL}/sessions/{st.session_state.session_id}/retry/stream",
-                    payload=None,
+                    payload=({"llm": _sel} if _sel else None),
                 )
             if err:
                 st.session_state.last_error = err
@@ -362,9 +482,13 @@ if st.session_state.session_id and st.session_state.phase != "done":
         pending = st.session_state.pending_input
         st.session_state.pending_input = None
         with st.chat_message("assistant"):
+            _payload = {"message": pending}
+            _sel = _llm_payload("interview")
+            if _sel:
+                _payload["llm"] = _sel
             buf, phase, ctx, err, trunc = _stream_assistant(
                 f"{API_URL}/sessions/{st.session_state.session_id}/chat/stream",
-                payload={"message": pending},
+                payload=_payload,
             )
         if err:
             st.session_state.last_error = err

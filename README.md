@@ -4,13 +4,20 @@ An adversarial **AI System Design interviewer** that asks architectural question
 (e.g., *"Design a URL Shortener"*), drives a multi-phase interview, and produces
 **structured feedback** (scalability, availability, bottlenecks, API design).
 
-Runs **fully local** with **Ollama** — no OpenAI key needed.
+Runs **fully local** with **Ollama** — or switch to **GitHub Models** (cloud) per
+request from the UI. No OpenAI key needed.
 
 ## ✨ Features
 
+- **Pluggable LLM providers** — pick provider + model from the sidebar per session
+  (interview model and evaluation model can be different).
+  - **Ollama** (local, free, streams tokens)
+  - **GitHub Models** (cloud, OpenAI-compatible, fast, free with rate limits)
 - Phase-based state machine: `intro → requirements → high_level → deep_dive → evaluation`
 - Adversarial Staff Engineer persona (forces trade-offs, no hand-waving)
 - Live **Design Context** JSON that prevents context drift
+- **SSE token streaming** with mid-stream **Stop**, **Retry**, and **Edit-last** controls
+- Partial-output preservation if the stream is cut short (timeout / OOM)
 - Structured evaluation via **Pydantic + JSON-mode + retry-on-invalid**
 - Persistent sessions (resume any interview by ID)
 - SQLite by default; PostgreSQL ready via `DATABASE_URL`
@@ -18,12 +25,12 @@ Runs **fully local** with **Ollama** — no OpenAI key needed.
 
 ## 🧱 Stack
 
-| Layer    | Tech                                |
-| -------- | ----------------------------------- |
-| LLM      | **Ollama** (`llama3.1:8b` default)  |
-| Backend  | FastAPI + SQLAlchemy 2 + Pydantic 2 |
-| DB       | SQLite (dev) / PostgreSQL (prod)    |
-| Frontend | Streamlit                           |
+| Layer    | Tech                                                         |
+| -------- | ------------------------------------------------------------ |
+| LLM      | **Ollama** (local) and/or **GitHub Models** (cloud)          |
+| Backend  | FastAPI + SQLAlchemy 2 + Pydantic 2 + httpx                  |
+| DB       | SQLite (dev) / PostgreSQL (prod)                             |
+| Frontend | Streamlit                                                    |
 
 ## 🚀 Quick start
 
@@ -128,14 +135,57 @@ agreed scale numbers, APIs, or data models.
 
 ## 🔌 API
 
-| Method | Path                              | Purpose                       |
-| ------ | --------------------------------- | ----------------------------- |
-| POST   | `/sessions`                       | Start a new interview         |
-| GET    | `/sessions/{id}`                  | Fetch full session            |
-| POST   | `/sessions/{id}/chat`             | Send candidate message        |
-| POST   | `/sessions/{id}/evaluate`         | Generate structured scorecard |
-| GET    | `/sessions`                       | List interviews               |
-| GET    | `/health`                         | Health + active model         |
+| Method | Path                                       | Purpose                                      |
+| ------ | ------------------------------------------ | -------------------------------------------- |
+| GET    | `/health`                                  | Health + active default model                |
+| GET    | `/providers`                               | Available providers + models (UI discovery)  |
+| POST   | `/sessions`                                | Start a new interview                        |
+| GET    | `/sessions`                                | List interviews                              |
+| GET    | `/sessions/{id}`                           | Fetch full session                           |
+| POST   | `/sessions/{id}/chat`                      | Send candidate message (sync)                |
+| POST   | `/sessions/{id}/chat/stream`               | Stream interviewer reply (SSE)               |
+| POST   | `/sessions/{id}/retry/stream`              | Re-stream the last reply                     |
+| POST   | `/sessions/{id}/edit_last/stream`          | Edit last user message + re-stream reply     |
+| POST   | `/sessions/{id}/save_partial`              | Persist a stopped/truncated reply            |
+| POST   | `/sessions/{id}/evaluate`                  | Generate structured scorecard                |
+
+All request bodies that hit an LLM accept an optional `llm` field:
+```json
+{ "message": "...", "llm": { "provider": "github", "model": "openai/gpt-4o-mini" } }
+```
+Omit it to use the server-side defaults from `.env`.
+
+## 🧠 Multi-provider LLM
+
+The sidebar exposes two independent pickers:
+- **Interview model** — drives every chat turn (streaming)
+- **Evaluation model** — drives the final scorecard (JSON-mode)
+
+Both dropdowns are populated live from `GET /providers`, which lists:
+- All locally-installed Ollama models (`ollama list`)
+- All GitHub Models your token has access to
+
+### Use GitHub Models
+
+1. Create a PAT with **Models: Read** at <https://github.com/settings/personal-access-tokens/new>.
+2. Set in `.env`:
+   ```dotenv
+   GITHUB_TOKEN=github_pat_xxx
+   # Optional: change the default model
+   GITHUB_MODELS_MODEL=openai/gpt-4o-mini
+   ```
+3. Restart uvicorn, refresh the UI, pick `GitHub Models` in the sidebar.
+
+#### TLS behind a corporate proxy / antivirus
+If you see `CERTIFICATE_VERIFY_FAILED`, your network is intercepting TLS. Either:
+- Point at your corporate root cert: `GITHUB_CA_BUNDLE=C:\path\to\corp-root.pem`
+- Or (local dev only) `GITHUB_SSL_VERIFY=false`
+
+### Add a new provider
+Implement a class with the same async interface as `OllamaClient`
+(`chat`, `chat_stream`, `chat_structured`), then register it in
+[backend/llm/factory.py](backend/llm/factory.py). It will appear in the
+sidebar dropdown automatically.
 
 ## 🐘 Use PostgreSQL (Docker Desktop)
 
@@ -192,15 +242,17 @@ In pgAdmin (http://localhost:5050) → *Add New Server*:
 
 ```
 backend/
-  main.py              FastAPI app + routes
-  interview_engine.py  Orchestrates LLM calls per phase
+  main.py              FastAPI app + routes (incl. /providers, SSE endpoints)
+  interview_engine.py  Stateless orchestrator; takes an LLM client per call
   llm/
-    ollama_client.py   Async Ollama client + JSON retry
-    prompts.py         Interviewer / phase / evaluation prompts
+    ollama_client.py        Async Ollama client + JSON retry
+    github_models_client.py Async GitHub Models (OpenAI-compatible) client
+    factory.py              Provider registry + discovery (make_client / discover)
+    prompts.py              Interviewer / phase / evaluation prompts
   models.py            SQLAlchemy ORM (Session, Message, Evaluation)
-  schemas.py           Pydantic request/response models
+  schemas.py           Pydantic request/response models (incl. LLMSelection)
   database.py          Engine + session factory
   config.py            Settings via pydantic-settings
 frontend/
-  app.py               Streamlit chat UI
+  app.py               Streamlit chat UI (LLM picker, streaming, stop/retry/edit)
 ```
